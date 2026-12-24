@@ -103,6 +103,11 @@ Customization
 ---------------------------------------
 In Cortado you can customize multiple core concepts of coroutine runtime. They include:
 1) Allocator - it must follow `CoroutineAllocator` concept. A detailed exmaple is in `examples/ExampleCustomAllocator.cpp`.
+   - Stateless allocators (empty and default-constructible, see `TrivialCoroutineAllocator` concept, e.g. `Common::STLAllocator`) are never stored in a coroutine frame, copied or moved.
+   - Stateful allocators are passed as the first coroutine argument (or the first one after `this`), copied once and moved into the frame allocation.
+   - `allocate` must return memory aligned at least to `__STDCPP_DEFAULT_NEW_ALIGNMENT__`; `deallocate` and move construction must be `noexcept`.
+   - A frame is deallocated by its last owner (the `Task` or the coroutine itself), which may happen on another thread after `Wait()` returns. The allocator must be thread-safe accordingly and outlive all frames it allocated.
+   - Sized promise `operator delete` is used when `__cpp_sized_deallocation` is available, so no extra bookkeeping is needed for stateless allocators. Otherwise a small header with frame size precedes the frame. This can be overridden by defining `CORTADO_SIZED_FRAME_DEALLOCATION` to `0` or `1` consistently in all translation units.
 2) Scheduler - it must follow `CoroutineScheduler` concept. A detailed example is in `examples/ExampleCustomScheduler.cpp`.
 3) Exception handler:
 ```c++

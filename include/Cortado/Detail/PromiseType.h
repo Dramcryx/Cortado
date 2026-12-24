@@ -3,7 +3,14 @@
 
 // Cortado
 //
+#include <Cortado/Detail/CoroutineFrameAllocation.h>
 #include <Cortado/Detail/CoroutinePromiseBase.h>
+
+// STL
+//
+#include <concepts>
+#include <cstddef>
+#include <type_traits>
 
 namespace Cortado
 {
@@ -13,6 +20,16 @@ class Task;
 
 namespace Cortado::Detail
 {
+
+/// @brief Coroutine argument that provides a stateful allocator instance
+/// for frame allocation. Trivial allocators never need an instance.
+/// @tparam T Coroutine argument type.
+/// @tparam A Allocator type of @link Cortado::Concepts::TaskImpl
+/// TaskImpl@endlink.
+///
+template <typename T, typename A>
+concept FrameAllocatorArgument = !Concepts::TrivialCoroutineAllocator<A> &&
+                                 std::same_as<std::remove_cvref_t<T>, A>;
 
 /// @brief Final promise type.
 /// @tparam T @link Cortado::Concepts::TaskImpl TaskImpl@endlink.
@@ -27,13 +44,13 @@ struct PromiseType : Detail::CoroutinePromiseBaseWithValue<T, R>
     ///
     PromiseType() = default;
 
-    /// @brief Compiler contract: Defining `new` that uses custom allocator.
-    /// We will allocate extra space before the aligned frame to store the
-    /// allocator instance which will be used during deallocation.
+    /// @brief Compiler contract: Defining `new` that uses allocator passed
+    /// as the first coroutine argument. The allocator is copied once, moved
+    /// into the allocation and used during deallocation.
+    /// Not available for trivial allocators - they never need an instance.
     ///
     /// @tparam Alloc This one has to be `Allocator`. A template is used here
-    /// only to enable universal reference. The actual allocator instance is
-    /// always copied inside `AllocateFrame`.
+    /// only to prevent implicit conversions.
     ///
     /// @tparam Args Other coroutine arguments - ignored.
     ///
@@ -42,25 +59,22 @@ struct PromiseType : Detail::CoroutinePromiseBaseWithValue<T, R>
     ///
     /// @returns Pointer to coroutine frame start.
     ///
-    template <Concepts::CoroutineAllocator Alloc, typename... Args>
+    template <FrameAllocatorArgument<Allocator> Alloc, typename... Args>
     [[nodiscard]] static void *operator new(std::size_t size,
                                             Alloc &&a,
                                             [[maybe_unused]] Args &&...)
-        requires(std::is_same_v<std::remove_cvref_t<Alloc>, Allocator>)
     {
-        return AllocateFrame(size, a);
+        return FrameAllocation::Allocate(size, a);
     }
 
-    /// @brief Compiler contract: Defining `new` that uses custom allocator.
-    /// We will allocate extra space before the aligned frame to store the
-    /// allocator instance which will be used during deallocation.
-    /// This specific overload is designated to class methods (or lambdas).
+    /// @brief Compiler contract: Defining `new` that uses allocator passed
+    /// as the first argument of a class method (or lambda) coroutine.
     ///
     /// @tparam Class A class for which consturcted coroutine is a method.
+    /// Must not be an allocator itself, otherwise the overload above applies.
     ///
     /// @tparam Alloc This one has to be `Allocator`. A template is used here
-    /// only to enable universal reference. The actual allocator instance is
-    /// always copied inside `AllocateFrame`.
+    /// only to prevent implicit conversions.
     ///
     /// @tparam Args Other coroutine arguments - ignored.
     ///
@@ -70,81 +84,52 @@ struct PromiseType : Detail::CoroutinePromiseBaseWithValue<T, R>
     /// @returns Pointer to coroutine frame start.
     ///
     template <typename Class,
-              Concepts::CoroutineAllocator Alloc,
+              FrameAllocatorArgument<Allocator> Alloc,
               typename... Args>
     [[nodiscard]] static void *operator new(std::size_t size,
                                             [[maybe_unused]] Class &,
                                             Alloc &&a,
                                             [[maybe_unused]] Args &&...)
-        requires(
-            !std::convertible_to<std::remove_cvref_t<Class> &, Allocator &> &&
-            std::is_same_v<std::remove_cvref_t<Alloc>, Allocator>)
+        requires(!std::derived_from<std::remove_cvref_t<Class>, Allocator>)
     {
-        return AllocateFrame(size, a);
+        return FrameAllocation::Allocate(size, a);
     }
 
-    /// @brief Compiler contract: Defining `new` that uses custom allocator.
-    /// We will allocate extra space before the aligned frame to store the
-    /// allocator instance which will be used during deallocation.
-    /// This specific overload is only supported if allocator is not provided
-    /// within coroutine arguments list and if allocator is
-    /// default-constructible (such as std::allocator).
+    /// @brief Compiler contract: Defining `new` that uses a
+    /// default-constructed allocator. This is the only overload for trivial
+    /// allocators and a fallback for default-constructible stateful ones
+    /// when allocator is not provided within coroutine arguments.
     ///
     /// @param size `new` operator contract. Frame size calculated by compiler.
     ///
     /// @returns Pointer to coroutine frame start.
     ///
     [[nodiscard]] static void *operator new(std::size_t size)
-        requires std::is_default_constructible_v<Allocator>
+        requires std::default_initializable<Allocator>
     {
-        Allocator a;
-        return AllocateFrame(size, a);
+        return FrameAllocation::Allocate(size);
     }
 
-    /// @brief Compiler contract: Defining `delete` that uses custom allocator.
+#if CORTADO_SIZED_FRAME_DEALLOCATION
+    /// @brief Compiler contract: Sized `delete` that uses custom allocator.
     ///
     /// @param ptr Pointer to coroutine frame start.
     /// @param size Frame size calculated by compiler.
     ///
     static void operator delete(void *ptr, std::size_t size) noexcept
     {
-        std::byte *rawMemory = static_cast<std::byte *>(ptr);
-
-        // Offset back to allocator storage
-        //
-        rawMemory -= AllocatorSizeAlignedByPromise();
-
-        // Cast to allocator pointer
-        //
-        Allocator *allocatorPtr = reinterpret_cast<Allocator *>(rawMemory);
-
-        // Extract allocator from storage
-        //
-        Allocator allocator{
-            [allocatorPtr]()
-            {
-                if constexpr (std::is_move_constructible_v<Allocator>)
-                {
-                    return std::move(*allocatorPtr);
-                }
-                else
-                {
-                    return *allocatorPtr;
-                }
-            }()};
-
-        // Destroy in-frame stored allocator as we are going to clear out the
-        // frame
-        //
-        allocatorPtr->~Allocator();
-
-        // Restore total allocation size
-        //
-        const std::size_t totalAllocationSize =
-            AllocatorSizeAlignedByPromise() + size;
-
-        allocator.deallocate(rawMemory, totalAllocationSize);
+        FrameAllocation::Deallocate(ptr, size);
     }
+#else
+    /// @brief Compiler contract: Unsized `delete` that uses custom allocator.
+    ///
+    /// @param ptr Pointer to coroutine frame start.
+    ///
+    static void operator delete(void *ptr) noexcept
+    {
+        FrameAllocation::Deallocate(ptr);
+    }
+#endif
 
     /// @brief Compiler contract: First suspension point return value.
     /// @returns Task object.
@@ -161,57 +146,7 @@ struct PromiseType : Detail::CoroutinePromiseBaseWithValue<T, R>
     }
 
 private:
-    /// @brief Helper for frame allocation.
-    /// @param size Size of aligned frame requested by compiler.
-    /// @param a Allocator instance to use for allocation.
-    /// @returns Pointer to aligned frame start.
-    ///
-    inline static void *AllocateFrame(std::size_t size, Allocator &a)
-    {
-        // Total allocation size includes:
-        // --------------------------------------
-        // | Allocator instance | Aligned frame |
-        // --------------------------------------
-        //
-        const std::size_t totalAllocationSize =
-            AllocatorSizeAlignedByPromise() + size;
-
-        // Allocate full storage size
-        //
-        void *rawPtr = a.allocate(totalAllocationSize);
-
-        if (rawPtr == nullptr)
-        {
-            return nullptr;
-        }
-
-        // Copy-place the allocator
-        //
-        ::new (rawPtr) Allocator{a};
-
-        // Advance pointer to 'after allocator' position and return
-        //
-        std::byte *rawMemory = static_cast<std::byte *>(rawPtr);
-
-        return rawMemory + AllocatorSizeAlignedByPromise();
-    }
-
-    /// @brief Helper for alignment calculations.
-    /// Canonical alignment formula to ensure allocator is properly aligned
-    /// @returns Aligned size of Allocator.
-    ///
-    inline static constexpr std::size_t AllocatorSizeAlignedByPromise()
-    {
-        constexpr std::size_t frameAlignment = alignof(PromiseType);
-        constexpr std::size_t allocatorAlignment = alignof(Allocator);
-
-        constexpr std::size_t finalAllocatorAlignment =
-            allocatorAlignment > frameAlignment ? allocatorAlignment
-                                                : frameAlignment;
-
-        return (sizeof(Allocator) + (finalAllocatorAlignment - 1)) &
-               ~(finalAllocatorAlignment - 1);
-    }
+    using FrameAllocation = Detail::CoroutineFrameAllocation<Allocator>;
 };
 
 } // namespace Cortado::Detail

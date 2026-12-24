@@ -27,7 +27,7 @@ struct FakeFrames
 
     // Our fake memory that we will pretend to allocate
     //
-    alignas(8) std::array<std::array<unsigned char, 1024>, 8> Frames;
+    alignas(__STDCPP_DEFAULT_NEW_ALIGNMENT__) std::array<std::array<unsigned char, 1024>, 8> Frames;
     std::array<bool, 8> FrameBusiness{false};
 
     std::size_t CurrentFrame = 0;
@@ -71,7 +71,7 @@ public:
         return FakeFramesPtr->AllocateNext();
     }
 
-    void deallocate(void *ptr, std::size_t)
+    void deallocate(void *ptr, std::size_t) noexcept
     {
         FakeFramesPtr->Deallocate(ptr);
     }
@@ -89,9 +89,15 @@ struct TaskImplWithCustomAllocator :
 template <typename T = void>
 using Task = Cortado::Task<T, TaskImplWithCustomAllocator>;
 
+// The coroutine completes synchronously, so its frame stays alive until the
+// Task is destroyed. If a coroutine finishes on another thread, the frame is
+// released by whichever owner drops the last reference - the Task or the
+// coroutine itself - so a real allocator must be thread-safe and outlive all
+// frames.
+//
 Task<> NothingAsync(ExampleCustomAllocator)
 {
-    co_await Cortado::ResumeBackground();
+    co_return;
 }
 
 int main()
