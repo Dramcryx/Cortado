@@ -11,6 +11,10 @@
 #include <Cortado/Task.h>
 #include <Cortado/Concepts/BackgroundResumable.h>
 
+// STL
+//
+#include <memory>
+
 namespace Cortado
 {
 /// @brief Task-to-task awaiter implementation.
