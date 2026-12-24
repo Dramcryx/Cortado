@@ -297,24 +297,45 @@ TEST(CoroutineAllocatorTest, FrameKeepsDefaultNewAlignment)
 
     constexpr std::size_t alignment = __STDCPP_DEFAULT_NEW_ALIGNMENT__;
 
-    using Task =
-        Cortado::Task<std::uintptr_t,
-                      TaskImplWithCustomAllocator<PointerSizedAllocator>>;
-
-    auto taskLambda = [](PointerSizedAllocator) -> Task
+    // Captures frame address, which is the pointer returned by promise
+    // `operator new`.
+    //
+    struct FrameAddressAwaiter
     {
-        alignas(alignment) std::byte buffer[alignment]{};
-        co_await Cortado::ResumeBackground();
-        buffer[0] = std::byte{1};
-        co_return reinterpret_cast<std::uintptr_t>(&buffer[0]);
+        std::uintptr_t &Address;
+
+        bool await_ready() noexcept
+        {
+            return false;
+        }
+
+        bool await_suspend(std::coroutine_handle<> h) noexcept
+        {
+            Address = reinterpret_cast<std::uintptr_t>(h.address());
+            return false;
+        }
+
+        void await_resume() noexcept
+        {
+        }
+    };
+
+    using Task =
+        Cortado::Task<void, TaskImplWithCustomAllocator<PointerSizedAllocator>>;
+
+    auto taskLambda = [](PointerSizedAllocator,
+                         std::uintptr_t &frameAddress) -> Task
+    {
+        co_await FrameAddressAwaiter{frameAddress};
     };
 
     SharedAllocatorState state;
+    std::uintptr_t frameAddress = 0;
 
-    const std::uintptr_t address =
-        taskLambda(PointerSizedAllocator{&state}).Get();
+    taskLambda(PointerSizedAllocator{&state}, frameAddress).Get();
 
-    EXPECT_EQ(0u, address % alignment);
+    EXPECT_NE(0u, frameAddress);
+    EXPECT_EQ(0u, frameAddress % alignment);
     EXPECT_EQ(1, state.AllocationCount);
     EXPECT_EQ(1, state.DeallocationCount);
     EXPECT_EQ(0, state.SizeMismatchCount);
