@@ -90,7 +90,8 @@ struct PromiseType : Detail::CoroutinePromiseBaseWithValue<T, R>
                                             [[maybe_unused]] Class &,
                                             Alloc &&a,
                                             [[maybe_unused]] Args &&...)
-        requires(!std::derived_from<std::remove_cvref_t<Class>, Allocator>)
+        requires(
+            !std::convertible_to<std::remove_cvref_t<Class> &, Allocator &>)
     {
         return FrameAllocation::Allocate(size, a);
     }
